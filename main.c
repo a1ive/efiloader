@@ -60,6 +60,68 @@ static VOID CopyString16(CHAR16* Destination, const CHAR16* Source, UINTN Destin
 
 #define DEFAULT_IMAGE_PATH L"\\shell.efi"
 
+#if defined(_M_ARM64)
+/* SCTLR.M (MMU), SCTLR.C (data cache), SCTLR.I (instruction cache) */
+#define ARM64_SCTLR_SWITCH_MASK ((1ULL << 0) | (1ULL << 2) | (1ULL << 12))
+
+/* Returns FALSE for a reserved TG0 encoding. */
+static BOOLEAN Arm64Ttbr0Walk(UINT64 Tcr, UINT32* GranuleShift, UINT32* StartLevel)
+{
+	UINT32 Shift;
+	UINT32 VaBits;
+	UINT32 Stride;
+	UINT32 Levels;
+
+	switch ((Tcr >> 14) & 3)
+	{
+	case 0:
+		Shift = 12;
+		break;
+	case 1:
+		Shift = 16;
+		break;
+	case 2:
+		Shift = 14;
+		break;
+	default:
+		return FALSE;
+	}
+
+	VaBits = 64 - (UINT32)(Tcr & 0x3F);
+	if (VaBits <= Shift)
+	{
+		return FALSE;
+	}
+
+	Stride = Shift - 3;
+	Levels = (VaBits - Shift + Stride - 1) / Stride;
+	if (Levels > 4)
+	{
+		return FALSE;
+	}
+
+	*GranuleShift = Shift;
+	*StartLevel = 4 - Levels;
+	return TRUE;
+}
+
+static BOOLEAN Arm64SameTtbr0Walk(UINT64 ApplicationTcr, UINT64 FirmwareTcr)
+{
+	UINT32 ApplicationShift;
+	UINT32 ApplicationLevel;
+	UINT32 FirmwareShift;
+	UINT32 FirmwareLevel;
+
+	if (!Arm64Ttbr0Walk(ApplicationTcr, &ApplicationShift, &ApplicationLevel) ||
+		!Arm64Ttbr0Walk(FirmwareTcr, &FirmwareShift, &FirmwareLevel))
+	{
+		return FALSE;
+	}
+
+	return (ApplicationShift == FirmwareShift) && (ApplicationLevel == FirmwareLevel);
+}
+#endif
+
 NTSTATUS BLAPI BlApplicationEntry(BOOT_APPLICATION_PARAMETER_BLOCK* BootParameters)
 {
 	CHAR16 TargetImagePath[MAX_PATH] = DEFAULT_IMAGE_PATH;
@@ -69,6 +131,11 @@ NTSTATUS BLAPI BlApplicationEntry(BOOT_APPLICATION_PARAMETER_BLOCK* BootParamete
 	UINTN FirmwareDescriptorSize;
 	NTSTATUS PayloadStatus;
 	NTSTATUS Status = STATUS_UNSUCCESSFUL;
+#if defined(_M_ARM64)
+	UINT32 ApplicationEl;
+	UINT64 ApplicationTcr;
+	BOOLEAN TcrWalkMismatch;
+#endif
 
 	SerialInitialize();
 	SerialPrint(L"BlApplicationEntry\n");
@@ -126,8 +193,36 @@ NTSTATUS BLAPI BlApplicationEntry(BOOT_APPLICATION_PARAMETER_BLOCK* BootParamete
 		SerialPrint(L"ARM64 FW descriptor too small: 0x%016llX\n",
 			(UINT64)FirmwareDescriptorSize);
 		Status = STATUS_NOT_SUPPORTED;
-		goto fail;
+		return Status;
 	}
+
+	/*
+	 * The restore sequence only writes *_EL1 registers. When the application
+	 * itself runs at EL2 they would not affect the current translation regime.
+	 */
+	ApplicationEl = ArchReadCurrentEl();
+	if (ApplicationEl != 1)
+	{
+		return STATUS_NOT_SUPPORTED;
+	}
+
+	/*
+	 * Different cacheability or MMU enable bits would need cache maintenance
+	 * around the switch, which the restore sequence does not do.
+	 */
+	if (((ArchReadSctlr() ^ Firmware->ProcessorState.Sctlr) & ARM64_SCTLR_SWITCH_MASK) != 0)
+	{
+		return STATUS_NOT_SUPPORTED;
+	}
+
+	/*
+	 * Instructions between the TCR/TTBR writes and the TLB invalidation are
+	 * only safe on a TLB miss if both contexts walk TTBR0 the same way. A
+	 * mismatch is reported after the switch rather than rejected, because the
+	 * window only fetches from the current, recently used code page.
+	 */
+	ApplicationTcr = ArchReadTcr();
+	TcrWalkMismatch = !Arm64SameTtbr0Walk(ApplicationTcr, Firmware->ProcessorState.Tcr);
 #endif
 
 #if defined(_M_X64)
@@ -257,6 +352,27 @@ NTSTATUS BLAPI BlApplicationEntry(BOOT_APPLICATION_PARAMETER_BLOCK* BootParamete
 
 	EfiPrint(L"EFILOADER: Copyright (c) 2026 A1ive <https://github.com/a1ive/efiloader>\n");
 	EfiPrint(L"Firmware Descriptor v%x\n", (UINT64)Firmware->Version);
+
+#if defined(_M_ARM64)
+	/*
+	 * Boot Manager drops an EL2 firmware to EL1 for boot applications and uses
+	 * a private EL2 stub to go back up. That stub is not used here, so the
+	 * firmware and everything it starts keep running at EL1.
+	 */
+	if (Firmware->ProcessorState.CurrentEl > ApplicationEl)
+	{
+		EfiPrint(L"Warning: firmware EL%x is running at EL%x\n",
+			(UINT64)Firmware->ProcessorState.CurrentEl,
+			(UINT64)ApplicationEl);
+	}
+
+	if (TcrWalkMismatch)
+	{
+		EfiPrint(L"Warning: TTBR0 walk differs between contexts (tcr 0x%llx -> 0x%llx)\n",
+			ApplicationTcr,
+			Firmware->ProcessorState.Tcr);
+	}
+#endif
 
 	if (PayloadStatus == STATUS_SUCCESS)
 	{

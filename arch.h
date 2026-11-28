@@ -27,3 +27,9 @@ VOID ArchRestoreFirmwareContext(
 #if defined(_M_X64)
 VOID ArchRestoreFirmwarePageTable(UINT64 Cr3);
 #endif
+
+#if defined(_M_ARM64)
+UINT32 ArchReadCurrentEl(VOID);
+UINT64 ArchReadSctlr(VOID);
+UINT64 ArchReadTcr(VOID);
+#endif
