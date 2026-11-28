@@ -34,6 +34,26 @@ On ARM64, the restored firmware context includes:
 - `MAIR_EL1`
 - DAIF IRQ state
 
+On x86 (IA32), support is **experimental**. Current IA32 Boot Manager builds do
+not export the private firmware/application processor contexts in the firmware
+descriptor, so `efiloader` only switches paging and interrupt state (CR0.PG,
+CR4.PAE, IF) instead of restoring a full processor context. It may not work
+with every IA32 firmware or Boot Manager build.
+
+## Supported Architectures
+
+| Architecture | Status       |
+| ------------ | ------------ |
+| x64          | Supported    |
+| ARM64        | Supported    |
+| x86 (IA32)   | Experimental |
+
+## Secure Boot
+
+Secure Boot is **not supported**. `efiloader` is not signed, and it requires
+Boot Manager integrity checks to be disabled (`nointegritychecks`). Disable
+Secure Boot in the firmware settings before using it.
+
 ## Embedded Payload
 
 `efiloader` can embed one EFI application or driver as an `RCDATA` resource.
