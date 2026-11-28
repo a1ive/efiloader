@@ -77,7 +77,7 @@ NTSTATUS BLAPI BlApplicationEntry(BOOT_APPLICATION_PARAMETER_BLOCK* BootParamete
 	{
 		SerialPrint(L"BP invalid\n");
 		Status = STATUS_INVALID_PARAMETER;
-		goto fail;
+		return Status;
 	}
 
 	Firmware = (BL_FIRMWARE_DESCRIPTOR*)((UINT8*)BootParameters + BootParameters->FirmwareParametersOffset);
@@ -90,6 +90,23 @@ NTSTATUS BLAPI BlApplicationEntry(BOOT_APPLICATION_PARAMETER_BLOCK* BootParamete
 		(UINT64)BootParameters->FirmwareParametersOffset,
 		(UINT64)BootParameters->ReturnArgumentsOffset);
 
+	SerialPrint(L"BP translation=0x%08X\n", (UINT64)BootParameters->MemoryTranslationType);
+
+#if defined(_M_X64) || defined(_M_ARM64)
+	/*
+	 * Switching CR3/TTBR continues execution at the current PC/SP and keeps using
+	 * BootParameters, the firmware descriptor, globals and stack locals. That
+	 * only works when the application context is identity mapped, i.e. Boot
+	 * Manager started us with physical memory translation.
+	 */
+	if (BootParameters->MemoryTranslationType != BOOT_MEMORY_TRANSLATION_TYPE_PHYSICAL)
+	{
+		SerialPrint(L"Unsupported memory translation type %x\n",
+			(UINT64)BootParameters->MemoryTranslationType);
+		return STATUS_NOT_SUPPORTED;
+	}
+#endif
+
 	SerialPrint(L"FW version=0x%016llX size=0x%016llX image=%p st=%p\n",
 		(UINT64)Firmware->Version,
 		(UINT64)FirmwareDescriptorSize,
@@ -100,7 +117,7 @@ NTSTATUS BLAPI BlApplicationEntry(BOOT_APPLICATION_PARAMETER_BLOCK* BootParamete
 	{
 		SerialPrint(L"Unsupported FW version %x\n", (UINT64)Firmware->Version);
 		Status = STATUS_NOT_SUPPORTED;
-		goto fail;
+		return Status;
 	}
 
 #if defined(_M_ARM64)
@@ -177,7 +194,7 @@ NTSTATUS BLAPI BlApplicationEntry(BOOT_APPLICATION_PARAMETER_BLOCK* BootParamete
 	if (Status != STATUS_SUCCESS)
 	{
 		SerialPrint(L"FW invalid\n");
-		goto fail;
+		return Status;
 	}
 
 	PayloadStatus = PayloadLocate((VOID*)(UINTN)BootParameters->ImageBase, BootParameters->ImageSize, &EmbeddedPayload);
@@ -210,6 +227,24 @@ NTSTATUS BLAPI BlApplicationEntry(BOOT_APPLICATION_PARAMETER_BLOCK* BootParamete
 	}
 	else
 	{
+		X64_DESCRIPTOR_TABLE_REGISTER AppGdtr;
+		X64_DESCRIPTOR_TABLE_REGISTER AppIdtr;
+
+		/*
+		 * v1 descriptors only carry the firmware CR3, so GDTR/IDTR stay as they
+		 * are in the application context. Boot Manager is expected to share the
+		 * firmware tables there (observed with ref/ms7 Win7 bootx64.efi under
+		 * QEMU: GDTR/IDTR match the firmware values); log them so a mismatch on
+		 * other builds can be diagnosed.
+		 */
+		_sgdt(&AppGdtr);
+		__sidt(&AppIdtr);
+		SerialPrint(L"APP gdtr=0x%016llX:0x%016llX idtr=0x%016llX:0x%016llX\n",
+			(UINT64)AppGdtr.Base,
+			(UINT64)AppGdtr.Limit,
+			(UINT64)AppIdtr.Base,
+			(UINT64)AppIdtr.Limit);
+
 		SerialPrint(L"Restoring Firmware CR3\n");
 		ArchRestoreFirmwarePageTable(Firmware->ProcessorState.Cr3);
 		SerialPrint(L"Firmware CR3 restored\n");
@@ -230,7 +265,10 @@ NTSTATUS BLAPI BlApplicationEntry(BOOT_APPLICATION_PARAMETER_BLOCK* BootParamete
 
 	Status = EfiStartApplication(TargetImagePath, NULL, 0, NULL);
 
-fail:
+	/*
+	 * The firmware context switch is one-way: the Boot Manager application
+	 * context is not restored, so never return from here.
+	 */
 	for (;;)
 	{
 		HaltProcessor();
